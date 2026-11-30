@@ -1,0 +1,7 @@
+# Never commit your own documents or reports: they are what Grammar Hermit keeps private.
+*.docx
+!examples/*.docx
+*.html
+*.log
+__pycache__/
+.venv/

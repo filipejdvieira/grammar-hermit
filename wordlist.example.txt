@@ -1,0 +1,15 @@
+# Grammar Hermit word list: one correct term per line. Lines starting with # are ignored.
+# Plurals of listed terms are recognised automatically (autoinducer -> autoinducers).
+# Acronyms (EV, QS, sRNA, C12-HSL) are recognised automatically and don't need to be listed.
+#
+# Shared list for everyone on the machine: /opt/grammar-hermit/wordlist.txt
+# Personal list:                          ~/.hermit_words.txt
+#
+# Examples:
+Pseudomonas
+Vibrio
+autoinducer
+homoserine
+quinolone
+apolar
+Da
