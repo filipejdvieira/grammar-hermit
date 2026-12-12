@@ -1,0 +1,13 @@
+[Unit]
+Description=LanguageTool local server (Grammar Hermit)
+After=network.target
+
+[Service]
+User=languagetool
+WorkingDirectory=/opt/languagetool
+# No --public flag: the server only accepts connections from this machine.
+ExecStart=/usr/bin/java -cp languagetool-server.jar org.languagetool.server.HTTPServer --port 8081
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
