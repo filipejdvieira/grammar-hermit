@@ -97,8 +97,14 @@ mkdir -p "$PREFIX"
 [[ -d "$PREFIX/.venv" ]] || python3 -m venv "$PREFIX/.venv"
 "$PREFIX/.venv/bin/pip" install -q --upgrade pip
 "$PREFIX/.venv/bin/pip" install -q -r "$HERE/requirements.txt"
-install -m 644 "$HERE/grammar_hermit.py" "$PREFIX/grammar_hermit.py"
-install -m 644 "$HERE/hermit_docx.py" "$PREFIX/hermit_docx.py"
+for module in grammar_hermit.py hermit_docx.py hermit_names.py hermit_queue.py; do
+  install -m 644 "$HERE/$module" "$PREFIX/$module"
+done
+# shared queue: one run on the GPU at a time (every user must be able to take the lock and update the status)
+for f in queue.lock queue.status; do
+  [[ -f "$PREFIX/$f" ]] || touch "$PREFIX/$f"
+  chmod 666 "$PREFIX/$f"
+done
 if [[ ! -f "$PREFIX/wordlist.txt" ]]; then
   install -m 644 "$HERE/wordlist.example.txt" "$PREFIX/wordlist.txt"
 fi

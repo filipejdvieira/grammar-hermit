@@ -13,24 +13,29 @@ Tasks:
   structure the local LLM reviews the outline (headings + first sentence of each paragraph)
   figures   rule-based check that figure and table numbers in the text match the captions
 
-Your documents are never modified. For .docx files, Grammar Hermit also writes an annotated copy
-(<name>_hermit.docx): spelling/grammar fixes as tracked changes, everything else as comments.
+Your documents are never modified. For .docx files, Grammar Hermit also writes two annotated copies:
+  <name>_hermit_comments.docx     spelling/grammar fixes as tracked changes, everything else as comments
+  <name>_hermit_suggestions.docx  spelling/grammar fixes and style rewrites as tracked changes (two authors)
+and <report>_findings.json, from which either copy can be made again later without the model (--rebuild).
 
 Examples:
     hermit paper.docx --language en-US --doc-type paper
     hermit review.docx --tasks spelling style structure figures --doc-type review --language en-US
     hermit antrag.docx --tasks spelling style --doc-type grant --context "DFG Sachbeihilfe"
     hermit paper.docx --tasks figures            # no GPU needed
+    hermit --rebuild report_findings.json --word-output suggestions   # seconds, no model
 
 Grammar Hermit - Copyright 2026 Filipe José Dias Vieira - https://github.com/filipejdvieira/grammar-hermit
 Licensed under the PolyForm Strict License 1.0.0 (noncommercial use only, no changes or redistribution).
 See LICENSE and README.md.
 """
 
-__version__ = "0.2.0"
+__version__ = "0.2.2"
 
 import argparse
 import difflib
+import hashlib
+import io
 import os
 import html
 import json
@@ -40,6 +45,8 @@ import time
 from pathlib import Path
 
 import requests
+
+import hermit_names
 
 try:
     import docx  # python-docx
@@ -131,7 +138,8 @@ Strict rules:
 - Do not report spelling or grammar errors; another tool handles those.
 - "original" must be copied EXACTLY from the passage, character for character: a phrase or at most one sentence.
 - "suggestion" is your rewritten version of exactly that text, in the same language.
-- "reason" explains in one short sentence, in the same language as the passage, why it is better.
+- "reason" says in one short sentence, in the same language as the passage, why the new wording is better for the
+  reader. Don't list or quote the changes (the reader sees them), and don't mention spelling or grammar.
 - If the passage is already well written, return an empty list. Do not invent problems.
 
 Respond ONLY with JSON in this shape:
@@ -176,14 +184,18 @@ def _cell_text(cell) -> str:
     return "\n".join(p.text for p in cell.paragraphs).strip()
 
 
-def read_docx(path: Path):
-    """Read a .docx in document order. Returns (blocks, tables):
+def read_docx(path: Path, data: bytes | None = None):
+    """Read a .docx in document order (from data, the file's bytes, if given). Returns (blocks, tables, meta):
     blocks = [(paragraph_text, style_name)] with empty paragraphs removed; paragraphs inside tables have their
              style prefixed with TABLE_CELL (used by the structure outline and the figure check)
-    tables = [{"rows": [[cell, ...], ...], "caption": str, "block": index of the table's first block}]"""
-    document = docx.Document(str(path))
+    tables = [{"rows": [[cell, ...], ...], "caption": str, "block": index of the table's first block}]
+    meta = {"document", "paras", "italics", "data" (the bytes read), "sha256"}"""
+    if data is None:
+        data = path.read_bytes()  # kept, so the Word copies are made from exactly the version that was checked
+    document = docx.Document(io.BytesIO(data))
     blocks, tables, last_para, await_caption = [], [], "", False
-    paras = []  # the python-docx Paragraph behind each block (for the annotated Word copy)
+    paras = []    # the python-docx Paragraph behind each block (for the annotated Word copy)
+    italics = []  # italic words of each block (species names, genes, Latin terms, emphasis)
     for child in document.element.body.iterchildren():
         tag = child.tag.rsplit("}", 1)[-1]
         if tag == "p":
@@ -193,6 +205,7 @@ def read_docx(path: Path):
                 continue
             blocks.append((text, p.style.name if p.style is not None else ""))
             paras.append(p)
+            italics.append(hermit_names.italic_words(p))
             if await_caption:  # caption placed below the table
                 cap = CAPTION_RE.match(text)
                 if cap and kind_of(cap.group(1)) == "table":
@@ -219,6 +232,7 @@ def read_docx(path: Path):
                                 blocks.append((cp.text.strip(),
                                                TABLE_CELL + (cp.style.name if cp.style is not None else "")))
                                 paras.append(cp)
+                                italics.append(hermit_names.italic_words(cp))
                         seen[cell._tc] = idx
                     row_blocks.append(seen[cell._tc])
                 if any(cells):
@@ -231,7 +245,8 @@ def read_docx(path: Path):
                 tables.append({"rows": rows, "caption": caption, "block": start, "cell_blocks": cell_blocks})
                 await_caption = not caption
             last_para = ""
-    return blocks, tables, {"document": document, "paras": paras}
+    return blocks, tables, {"document": document, "paras": paras, "italics": italics, "data": data,
+                            "sha256": hashlib.sha256(data).hexdigest()}
 
 
 def read_document(path: Path):
@@ -710,6 +725,11 @@ def check_languagetool(text: str, language: str, url: str, picky: bool, disabled
     return out
 
 
+REQUEST_LOG = []                    # one entry per model request: what it was, tokens in/out, time
+CURRENT = {"task": "", "item": ""}  # what the main loop is working on, for the log
+QUEUE = None                        # the GPU queue of this run (hermit_queue.GpuQueue), if any
+
+
 def call_ollama(model: str, system: str, text: str, schema: dict, url: str, num_ctx: int, temperature: float,
                 max_tokens: int = 1500):
     """One request to the local model. max_tokens caps the answer, so a model that gets stuck repeating itself
@@ -721,10 +741,21 @@ def call_ollama(model: str, system: str, text: str, schema: dict, url: str, num_
         "stream": False,
         "options": {"temperature": temperature, "num_ctx": num_ctx, "num_predict": max_tokens,
                     "repeat_penalty": 1.1},
+        "keep_alive": "15m",   # keep the model loaded between requests of a long run
     }
+    t0 = time.time()
     r = requests.post(f"{url}/api/chat", json=payload, timeout=600)
     r.raise_for_status()
     reply = r.json()
+    out_tok, gen_ns = reply.get("eval_count") or 0, reply.get("eval_duration") or 0
+    REQUEST_LOG.append({
+        "task": CURRENT["task"], "item": CURRENT["item"], "seconds": round(time.time() - t0, 1),
+        "prompt_tokens": reply.get("prompt_eval_count") or 0,
+        "prompt_seconds": round((reply.get("prompt_eval_duration") or 0) / 1e9, 2),
+        "output_tokens": out_tok, "output_seconds": round(gen_ns / 1e9, 2),
+        "tokens_per_second": round(out_tok / (gen_ns / 1e9), 1) if gen_ns else 0,
+        "load_seconds": round((reply.get("load_duration") or 0) / 1e9, 2),
+        "cut_off": reply.get("done_reason") == "length", "max_tokens": max_tokens})
     content = reply["message"]["content"]
     try:
         return json.loads(content), None
@@ -837,6 +868,51 @@ def filter_known(items: list[dict], args, from_lt: bool) -> tuple[list[dict], in
     return kept, hidden
 
 
+def filter_terms(items: list[dict], text: str, args, from_lt: bool, fname: str) -> tuple[list[dict], int]:
+    """filter_known, plus species names and other Latin terms (see hermit_names).
+    Unknown italic terms are removed here and reported once each (args.unclear)."""
+    kept, hidden = filter_known(items, args, from_lt)
+    names = args.names.get(fname)
+    out = []
+    for c in kept:
+        if from_lt:
+            if not c.get("is_spelling"):
+                out.append(c)
+                continue
+            off = c.get("offset", text.find(c["original"]))
+            before, after = text[max(0, off - 60):off], text[off + len(c["original"]):off + len(c["original"]) + 60]
+            verdicts = [(c["original"], hermit_names.classify(c["original"], before, after,
+                                                              c.get("replacements") or [], names),
+                         c.get("replacements") or [])]
+        else:
+            if c.get("type") == "error" or not c.get("original"):
+                out.append(c)
+                continue
+            pos = text.find(c["original"])
+            verdicts = []
+            for word, wpos, repl in hermit_names.changed_words(c["original"], c.get("suggestion", "")):
+                ctx = (pos + wpos) if pos >= 0 else -1
+                before = text[max(0, ctx - 60):ctx] if ctx >= 0 else c["original"][:wpos]
+                after = text[ctx + len(word):ctx + len(word) + 60] if ctx >= 0 else c["original"][wpos + len(word):]
+                verdicts.append((word, hermit_names.classify(word, before, after, repl, names), repl))
+        kinds = {v for _, v, _ in verdicts}
+        if verdicts and kinds <= {"name"}:
+            hidden += 1
+            args.names_hidden[fname] = args.names_hidden.get(fname, 0) + 1
+        elif verdicts and kinds <= {"name", "unclear"}:
+            hidden += 1
+            for word, v, repl in verdicts:
+                if v == "unclear":
+                    entry = args.unclear.setdefault(fname, {}).setdefault(word, {"count": 0, "suggestions": []})
+                    entry["count"] += 1
+                    for r in repl[:3]:
+                        if r and r not in entry["suggestions"]:
+                            entry["suggestions"].append(r)
+        else:
+            out.append(c)
+    return out, hidden
+
+
 def check_spelling_llm(text, model, args):
     known = ""
     if args.words:
@@ -947,14 +1023,14 @@ def locate_in_table(original: str, t: dict) -> tuple[str, list[tuple[int, int]]]
     return "; ".join(parts) + more, hits
 
 
-def check_table(t: dict, args, picky: bool, use_lt: bool, models: list[str], hidden: list[int]) -> dict:
+def check_table(t: dict, args, picky: bool, use_lt: bool, models: list[str], hidden: list[int], fname: str = "") -> dict:
     """Spelling (LanguageTool + model) and a consistency review for one table."""
     findings = []
     cell_texts = [v for row in t["rows"] for v in row if v]
     full = "\n\n".join(cell_texts)
     if use_lt:
         items = check_languagetool(full, args.language, args.lt_url, picky, TABLE_LT_DISABLED)
-        items, h = filter_known(items, args, True)
+        items, h = filter_terms(items, full, args, True, fname)
         hidden[0] += h
         for c in items:
             where, cells = locate_in_table(c["original"], t)
@@ -974,8 +1050,8 @@ def check_table(t: dict, args, picky: bool, use_lt: bool, models: list[str], hid
                 findings.append({"source": f"{model} · spelling", "where": "-", "cells": [], "original": "",
                                  "suggestion": "", "type": "error", "explanation": err, "found": False})
                 continue
-            items, h = filter_known(normalise(data.get("corrections", []), full, "type", "explanation",
-                                              split_long=True), args, False)
+            items, h = filter_terms(normalise(data.get("corrections", []), full, "type", "explanation",
+                                              split_long=True), full, args, False, fname)
             hidden[0] += h
             for c in items:
                 where, cells = locate_in_table(c["original"], t)
@@ -1153,6 +1229,36 @@ def write_report(results, checkers, timings, figure_issues, structure, table_res
         for fname, per_model in structure.items():
             body.append(render_structure(fname, per_model))
 
+    names_html = []
+    for fname in sorted(set(args.unclear) | set(args.name_issues) | set(args.names_hidden)):
+        unclear = args.unclear.get(fname, {})
+        variants = args.name_issues.get(fname, [])
+        hidden = args.names_hidden.get(fname, 0)
+        if not (unclear or variants or hidden):
+            continue
+        part = [f'<h3 class="fig">{html.escape(fname)}</h3>']
+        if hidden:
+            part.append(f"<p>{hidden} spelling hit(s) on species names, genes and Latin terms were not reported "
+                        f"(italic and Latin-looking, or abbreviated like <i>P. aeruginosa</i>).</p>")
+        if variants:
+            rows = "".join(f"<tr><td><i>{html.escape(v['rare'])}</i> ({v['rare_count']}&times;)</td>"
+                           f"<td><i>{html.escape(v['common'])}</i> ({v['common_count']}&times;)</td></tr>"
+                           for v in variants)
+            part.append("<p><b>Possibly inconsistent spelling of names</b> (a rare spelling next to a frequent, "
+                        "very similar one):</p><table class='findings'><tr><th>Rare spelling</th>"
+                        f"<th>Usual spelling in this document</th></tr>{rows}</table>")
+        if unclear:
+            rows = "".join(f"<tr><td><i>{html.escape(t)}</i></td><td>{e['count']}</td>"
+                           f"<td>{html.escape(', '.join(e['suggestions'][:3])) or '-'}</td></tr>"
+                           for t, e in sorted(unclear.items(), key=lambda kv: -kv[1]["count"]))
+            part.append("<p><b>Unknown terms</b>: italic words that are neither clearly a name nor a near-miss of "
+                        "an English word. Check each once; if it's correct, add it to your word list "
+                        "(<code>~/.hermit_words.txt</code>).</p><table class='findings'><tr><th>Term</th>"
+                        f"<th>Times flagged</th><th>Spell checker suggests</th></tr>{rows}</table>")
+        names_html.append("".join(part))
+    if names_html:
+        body.append("<h2>Names and unknown terms</h2>" + "".join(names_html))
+
     if figure_issues:
         body.append("<h2>Figure and table numbering</h2>")
         for fname, issues in figure_issues.items():
@@ -1168,7 +1274,7 @@ def write_report(results, checkers, timings, figure_issues, structure, table_res
         body.append("<h2>Text suggestions</h2>"
                     "<table class='summary'><tr><th>Checker</th><th>Suggestions</th><th>Text not found</th>"
                     "<th>Time</th></tr>" + "".join(rows) + "</table>"
-                    + (f"<p>{args.hidden_total} spelling hit(s) on acronyms or word-list terms were hidden "
+                    + (f"<p>{args.hidden_total} spelling hit(s) on acronyms, species names or word-list terms were hidden "
                        f"({len(args.words)} word-list terms loaded; use --check-acronyms to show acronyms).</p>"
                        if getattr(args, "hidden_total", 0) else "")
                     + "<p>Green entries are corrections, blue entries are style suggestions. Red entries quote "
@@ -1201,10 +1307,115 @@ def write_report(results, checkers, timings, figure_issues, structure, table_res
 
 # ---------------------------------------------------------------- main
 
+# ---------------------------------------------------------------- findings file and Word copies
+
+FINDINGS_FORMAT = 1
+
+
+def findings_entry(path, meta, blocks, passages, structure, figure_issues, tables, model, body_start,
+                   unclear_terms, name_variants, args) -> dict:
+    """All findings for one .docx, in a form that can be saved as JSON."""
+    return {
+        "source": {"name": path.name, "path": str(path.resolve()), "sha256": meta["sha256"],
+                   "bytes": len(meta["data"])},
+        "n_blocks": len(blocks), "model": model, "body_start": body_start,
+        "language": args.language, "doc_type": args.doc_type, "tasks": args.tasks,
+        "passages": [{"index": r["index"], "blocks": r["blocks"], "checks": r["checks"]} for r in passages],
+        "structure": structure, "figure_issues": figure_issues,
+        "tables": [{"label": label, "rows": t["rows"],
+                    "cell_blocks": [[r, c, idx] for (r, c), idx in t.get("cell_blocks", {}).items()],
+                    "result": res} for label, t, res in tables],
+        "unclear_terms": unclear_terms, "name_variants": name_variants,
+    }
+
+
+def write_findings(docs: list, out: Path) -> Path:
+    """<report>_findings.json next to the report. It contains text from the documents: readable only by you."""
+    path = out.with_name(out.stem + "_findings.json")
+    data = {"grammar_hermit": __version__, "format": FINDINGS_FORMAT,
+            "created": time.strftime("%Y-%m-%d %H:%M:%S"), "report": out.name, "documents": docs}
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1, default=list)
+    os.chmod(path, 0o600)
+    return path
+
+
+def write_word_copies(entry: dict, data: bytes, blocks, path: Path, out_dir: Path, which: str):
+    """Write <name>_hermit_comments.docx and/or <name>_hermit_suggestions.docx from one findings entry.
+    Each copy starts from a fresh read of `data` (the document as checked)."""
+    if which == "none":
+        return
+    import hermit_docx
+    tables = [(t["label"], {"rows": t["rows"], "cell_blocks": {(r, c): idx for r, c, idx in t["cell_blocks"]}},
+               t["result"]) for t in entry["tables"]]
+    passages = [dict(p, file=entry["source"]["name"]) for p in entry["passages"]]
+    for kind in (["comments", "suggestions"] if which == "both" else [which]):
+        target = out_dir / f"{path.stem}_hermit_{kind}.docx"
+        if target.resolve() == path.resolve():
+            sys.exit("Refusing to overwrite the original document.")
+        _, _, meta = read_docx(path, data)
+        if kind == "comments":
+            stats = hermit_docx.annotate(
+                meta, blocks, passages=passages, structure=entry["structure"],
+                figure_issues=entry["figure_issues"], tables=tables, model=entry["model"],
+                body_start=entry["body_start"], heading_level=heading_level, table_cell_prefix=TABLE_CELL,
+                unclear_terms=entry["unclear_terms"], name_variants=entry["name_variants"], out_path=target)
+        else:
+            stats = hermit_docx.annotate_suggestions(meta, blocks, passages=passages, tables=tables,
+                                                     model=entry["model"], out_path=target)
+        print(f"Word copy ({kind}) written to {target.resolve()}  ({stats})")
+
+
+def rebuild(args):
+    """hermit --rebuild <report>_findings.json [--word-output ...] [document.docx]"""
+    if args.word_output == "none":
+        sys.exit("Nothing to do: --rebuild makes Word copies; choose --word-output both, comments or suggestions.")
+    fpath = Path(args.rebuild)
+    if not fpath.is_file():
+        sys.exit(f"Findings file not found: {fpath}")
+    try:
+        data = json.loads(fpath.read_text(encoding="utf-8"))
+        docs = data["documents"]
+    except (ValueError, KeyError):
+        sys.exit(f"{fpath.name} is not a Grammar Hermit findings file.")
+    if data.get("format") != FINDINGS_FORMAT:
+        sys.exit(f"{fpath.name} was written by Grammar Hermit {data.get('grammar_hermit', '?')} and can't be read "
+                 f"by this version ({__version__}). Run the check again.")
+    given = {Path(p).name: Path(p) for p in args.inputs}
+    failed = 0
+    for entry in docs:
+        src = entry["source"]
+        candidates = [given.get(src["name"]), Path(src["path"]), fpath.parent / src["name"]]
+        path = next((c for c in candidates if c is not None and c.is_file()), None)
+        if path is None:
+            print(f"{src['name']}: document not found (looked in {Path(src['path']).parent} and {fpath.parent}). "
+                  f"Give its path after the findings file.")
+            failed += 1
+            continue
+        doc_bytes = path.read_bytes()
+        if hashlib.sha256(doc_bytes).hexdigest() != src["sha256"]:
+            print(f"{path.name}: the document has changed since the check ({data.get('created', '?')}), so the "
+                  f"findings no longer fit it. Run the check again on the new version.")
+            failed += 1
+            continue
+        blocks, _, _ = read_docx(path, doc_bytes)
+        if len(blocks) != entry["n_blocks"]:
+            print(f"{path.name}: the document reads differently than during the check (another Grammar Hermit "
+                  f"version?). Run the check again.")
+            failed += 1
+            continue
+        write_word_copies(entry, doc_bytes, blocks, path, fpath.parent, args.word_output)
+    if failed:
+        sys.exit(1)
+
+
 def main():
     ap = argparse.ArgumentParser(prog="hermit", description="Grammar Hermit: offline proofreading of confidential documents (spelling, style, structure, tables, figure numbering).")
     ap.add_argument("--version", action="version", version=f"Grammar Hermit {__version__}")
-    ap.add_argument("inputs", nargs="+", help=".docx/.txt/.md files or folders")
+    ap.add_argument("inputs", nargs="*", help=".docx/.txt/.md files or folders")
+    ap.add_argument("--status", action="store_true",
+                    help="show whether Grammar Hermit is busy (whose run, progress, how many are waiting) and exit")
     ap.add_argument("--tasks", nargs="+", choices=ALL_TASKS, default=["spelling", "figures"],
                     help="what to check (default: spelling figures)")
     ap.add_argument("--models", nargs="+", default=DEFAULT_MODELS,
@@ -1228,14 +1439,31 @@ def main():
     ap.add_argument("--include-references", action="store_true",
                     help="also check the reference list (by default checking stops at 'References')")
     ap.add_argument("--no-tables", action="store_true", help="don't check tables")
-    ap.add_argument("--no-word-output", action="store_true",
-                    help="don't write the annotated Word copy (<name>_hermit.docx) next to the report")
+    ap.add_argument("--word-output", choices=["both", "comments", "suggestions", "none"], default="both",
+                    help="annotated Word copies next to the report: <name>_hermit_comments.docx (fixes tracked, "
+                         "everything else as comments) and/or <name>_hermit_suggestions.docx (fixes and style "
+                         "rewrites tracked); default both")
+    ap.add_argument("--no-word-output", action="store_true", help="same as --word-output none")
+    ap.add_argument("--rebuild", metavar="FINDINGS_JSON",
+                    help="make the Word copies again from a run's <report>_findings.json, without the model "
+                         "(use with --word-output); the document must be unchanged since that run")
     ap.add_argument("--check-acronyms", action="store_true",
                     help="also report acronyms (EV, QS, sRNA, ...) as possible spelling errors")
     ap.add_argument("--out", default="report.html", help="output HTML file (default report.html)")
     ap.add_argument("--ollama-url", default=OLLAMA_URL)
     ap.add_argument("--lt-url", default=LT_URL)
     args = ap.parse_args()
+    if args.status:
+        import hermit_queue
+        hermit_queue.show_status()
+        return
+    if args.no_word_output:
+        args.word_output = "none"
+    if args.rebuild:
+        rebuild(args)
+        return
+    if not args.inputs:
+        ap.error("give at least one document (or use --status)")
     args.tasks = [t for t in ALL_TASKS if t in args.tasks]  # fixed order, no duplicates
 
     for url in (args.ollama_url, args.lt_url):
@@ -1246,6 +1474,7 @@ def main():
     if not files:
         sys.exit("No input files found.")
     args.words = load_wordlist(args.wordlist)
+    args.names, args.names_hidden, args.unclear, args.name_issues = {}, {}, {}, {}
     hidden_total = 0
 
     text_tasks = [t for t in args.tasks if t in ("spelling", "style")]
@@ -1265,6 +1494,10 @@ def main():
             print(f"  {f.name}: skipping {a} title-page paragraph(s) and {re_ - rs} reference paragraph(s)")
         body_starts[f.name] = a
         main_idx = list(range(a, rs)) + list(range(re_, len(blocks)))
+        if meta is not None:  # italic words of the main text and tables: species names, genes, Latin terms
+            index = hermit_names.NameIndex([w for i in main_idx for w in meta["italics"][i]])
+            args.names[f.name] = index
+            args.name_issues[f.name] = hermit_names.name_variants(index)
         if "figures" in args.tasks:
             fig_idx = list(range(0, rs)) + list(range(re_, len(blocks)))
             figure_issues[f.name] = check_figures([blocks[i] for i in fig_idx], fig_idx)
@@ -1282,13 +1515,77 @@ def main():
 
     checkers, timings, structure = [], {}, {}
 
+    global QUEUE
+    if bool(text_tasks) or "structure" in args.tasks:
+        import hermit_queue
+        QUEUE = hermit_queue.GpuQueue([str(f) for f in files])
+        QUEUE.acquire()
+        busy = hermit_queue.foreign_gpu_jobs()
+        if busy:
+            print("  Warning: other programs are using the graphics card: " + "; ".join(busy) + ".\n"
+                  "  The model may not fit and the run can be much slower than usual.", flush=True)
+    try:
+        _run_checks(args, files, results, all_blocks, doc_tables, figure_issues, metas, body_starts, skipped,
+                    text_tasks, use_lt, picky, checkers, timings, structure, hidden_total)
+    finally:
+        if QUEUE is not None:
+            QUEUE.release()
+
+
+def write_request_log(out: Path):
+    """Write one line per model request to <report>_timing.csv and print a short summary per task."""
+    import csv
+    path = out.with_name(out.stem + "_timing.csv")
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=list(REQUEST_LOG[0].keys()))
+        w.writeheader()
+        w.writerows(REQUEST_LOG)
+    print("Model requests (details in " + path.name + "):")
+    for task in dict.fromkeys(e["task"] for e in REQUEST_LOG):
+        rows = [e for e in REQUEST_LOG if e["task"] == task]
+        secs = sum(e["seconds"] for e in rows)
+        out_tok = sum(e["output_tokens"] for e in rows)
+        gen = sum(e["output_seconds"] for e in rows)
+        cut = sum(1 for e in rows if e["cut_off"])
+        print(f"  {task:10} {len(rows):3} request(s), {secs / 60:5.1f} min, "
+              f"{out_tok / max(len(rows), 1):5.0f} tokens written per request, "
+              f"{(out_tok / gen) if gen else 0:4.1f} tokens/s{f', {cut} cut off' if cut else ''}")
+
+
+def _check_vram(args, model):
+    """After the first request: warn if the model doesn't fit entirely on the graphics card."""
+    try:
+        reply = requests.get(f"{args.ollama_url}/api/ps", timeout=5).json()
+        for m in (reply.get("models", []) if isinstance(reply, dict) else []):
+            if m.get("name", "").split(":")[0] == model.split(":")[0] and m.get("size"):
+                share = m.get("size_vram", 0) / m["size"]
+                if share < 0.95:
+                    print(f"\n  Warning: only {share:.0%} of the model fits on the graphics card; the rest runs on the "
+                          f"processor, which is much slower. Is the card busy with another program?", flush=True)
+    except Exception:   # a check that must never stop a run
+        pass
+
+
+def _progress(text: str):
+    if QUEUE is not None:
+        QUEUE.update(text)
+
+
+def _run_checks(args, files, results, all_blocks, doc_tables, figure_issues, metas, body_starts, skipped,
+                text_tasks, use_lt, picky, checkers, timings, structure, hidden_total):
+    vram_checked = False
     if "structure" in args.tasks:
         for model in args.models:
             for fname, blocks in all_blocks.items():
                 print(f"  {model} \u00b7 structure  {fname}", end="", flush=True)
+                CURRENT.update(task="structure", item=fname)
+                _progress(f"structure ({fname})")
                 t0 = time.time()
                 try:
                     structure.setdefault(fname, {})[model] = check_structure_llm(blocks, model, args)
+                    if not vram_checked:
+                        _check_vram(args, model)
+                        vram_checked = True
                 except requests.RequestException as e:
                     structure.setdefault(fname, {})[model] = {"overall": f"Request failed: {e}", "findings": [],
                                                               "error": True, "outline": "", "n_headings": 0,
@@ -1301,7 +1598,9 @@ def main():
         t0 = time.time()
         for n, r in enumerate(results, 1):
             print(f"\r  {name}  {n}/{len(results)}", end="", flush=True)
-            items, hidden = filter_known(check_languagetool(r["text"], args.language, args.lt_url, picky), args, True)
+            _progress(f"LanguageTool {n}/{len(results)}")
+            items, hidden = filter_terms(check_languagetool(r["text"], args.language, args.lt_url, picky),
+                                         r["text"], args, True, r["file"])
             r["checks"][name] = items
             hidden_total += hidden
         timings[name] = time.time() - t0
@@ -1316,10 +1615,15 @@ def main():
             t0 = time.time()
             for n, r in enumerate(results, 1):
                 print(f"\r  {name}  {n}/{len(results)}", end="", flush=True)
+                CURRENT.update(task=task, item=f"{r['file']} passage {r['index']}")
+                _progress(f"{task} {n}/{len(results)}")
                 try:
                     items = fn(r["text"], model, args)
+                    if not vram_checked:
+                        _check_vram(args, model)
+                        vram_checked = True
                     if task == "spelling":
-                        items, hidden = filter_known(items, args, False)
+                        items, hidden = filter_terms(items, r["text"], args, False, r["file"])
                         hidden_total += hidden
                     r["checks"][name] = items
                 except requests.RequestException as e:
@@ -1332,8 +1636,10 @@ def main():
         for n, t in enumerate(tables, 1):
             label = table_label(t, n)
             print(f"  tables  {fname}  {n}/{len(tables)}", end="", flush=True)
+            CURRENT.update(task="table", item=f"{fname} table {n}")
+            _progress(f"tables {n}/{len(tables)}")
             t0 = time.time()
-            res = check_table(t, args, picky, use_lt, args.models, hidden_box)
+            res = check_table(t, args, picky, use_lt, args.models, hidden_box, fname)
             table_results.setdefault(fname, []).append((label, t, res))
             print(f"  ({time.time() - t0:.0f} s)")
     hidden_total += hidden_box[0]
@@ -1341,28 +1647,39 @@ def main():
     out = Path(args.out)
     args.hidden_total = hidden_total
     args.skipped = skipped
+    if QUEUE is not None:
+        QUEUE.update("writing the report and the Word copies")
     write_report(results, checkers, timings, figure_issues, structure, table_results, out, args)
 
-    # annotated Word copies: fixes as tracked changes, everything else as comments
-    if not args.no_word_output:
-        import hermit_docx
-        for fname, (path, meta) in metas.items():
-            target = out.parent / f"{path.stem}_hermit.docx"
-            if target.resolve() == path.resolve():
-                sys.exit("Refusing to overwrite the original document.")
-            stats = hermit_docx.annotate(
-                meta, all_blocks[fname],
-                passages=[r for r in results if r["file"] == fname],
-                structure=structure.get(fname, {}),
-                figure_issues=figure_issues.get(fname, []),
-                tables=table_results.get(fname, []),
-                model=args.models[0] if args.models else "",
-                body_start=body_starts.get(fname, 0),
-                heading_level=heading_level, table_cell_prefix=TABLE_CELL,
-                out_path=target)
-            print(f"Word copy written to {target.resolve()}  ({stats})")
+    # everything the Word copies need, so they can be made again later without the model (--rebuild)
+    docs = []
+    for fname, (path, meta) in metas.items():
+        docs.append(findings_entry(path, meta, all_blocks[fname],
+                                   passages=[r for r in results if r["file"] == fname],
+                                   structure=structure.get(fname, {}),
+                                   figure_issues=figure_issues.get(fname, []),
+                                   tables=table_results.get(fname, []),
+                                   model=args.models[0] if args.models else "",
+                                   body_start=body_starts.get(fname, 0),
+                                   unclear_terms=args.unclear.get(fname, {}),
+                                   name_variants=args.name_issues.get(fname, []), args=args))
+    if docs:
+        fpath = write_findings(docs, out)
+        print(f"Findings saved to {fpath.resolve()} (to make a Word copy again later: "
+              f"hermit --rebuild {fpath.name} --word-output comments|suggestions)")
+    for fname, (path, meta) in metas.items():
+        entry = next(d for d in docs if d["source"]["name"] == path.name)
+        entry = json.loads(json.dumps(entry, default=list))  # exactly what --rebuild would read back
+        write_word_copies(entry, meta["data"], all_blocks[fname], path, out.parent, args.word_output)
     if hidden_total:
-        print(f"Hidden: {hidden_total} spelling hit(s) on acronyms or word-list terms")
+        names = sum(args.names_hidden.values())
+        print(f"Hidden: {hidden_total} spelling hit(s) on acronyms, names or word-list terms"
+              f"{f' ({names} species names / Latin terms)' if names else ''}")
+    n_unclear = sum(len(v) for v in args.unclear.values())
+    if n_unclear:
+        print(f"Unknown terms: {n_unclear} (listed once each in the report; add correct ones to your word list)")
+    if REQUEST_LOG:
+        write_request_log(out)
     if figure_issues:
         errors = sum(1 for v in figure_issues.values() for i in v if i["level"] == "error")
         print(f"Figure/table check: {errors} error(s)")
